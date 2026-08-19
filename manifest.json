@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Colonist Resource Tracker",
-  "version": "1.3.0",
+  "version": "1.3.2",
   "description": "Tracks player resources and dev cards in colonist.io games with on-page overlay and unknown-card resolution.",
   "permissions": ["storage"],
   "host_permissions": ["https://colonist.io/*"],

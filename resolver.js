@@ -1,14 +1,14 @@
 'use strict';
 
 /**
- * Unknown-card tracking with per-steal probability distributions.
+ * Unknown-card tracking:
+ *   unknownIn  — hidden cards gained from robber steals (thief)
+ *   unknownOut — hidden cards lost to robber steals (victim)
  *
- * unknownIn  — count of hidden cards gained (robber steals received)
- * unknownOut — count of hidden cards lost (robber steals taken)
- *
- * Each pending steal stores P(resource) based on the victim's known hand
- * at steal time. Probabilities update as victim/thief reveal actions until
- * a steal hits 100% and resolves into a known resource type.
+ * Robbery: thief unknownIn +1, victim unknownOut +1.
+ * Build spend (thief): each missing requisite resource consumes one unkIn.
+ * Build spend (victim): deduces stolen card type → resolves victim unkOut.
+ * Identification links thief↔victim on the same steal record (one thief / one victim).
  */
 const ColonistResolver = (() => {
   const RESOURCES = ['tree', 'brick', 'sheep', 'wheat', 'ore'];
@@ -17,10 +17,6 @@ const ColonistResolver = (() => {
   function uniformProbs() {
     const p = 1 / RESOURCES.length;
     return Object.fromEntries(RESOURCES.map((r) => [r, p]));
-  }
-
-  function copyProbs(probs) {
-    return Object.fromEntries(RESOURCES.map((r) => [r, probs[r] || 0]));
   }
 
   function renormalize(probs) {
@@ -32,6 +28,10 @@ const ColonistResolver = (() => {
     for (const r of RESOURCES) {
       probs[r] = (probs[r] || 0) / sum;
     }
+  }
+
+  function snapshotHand(player) {
+    return Object.fromEntries(RESOURCES.map((r) => [r, Math.max(0, player[r] || 0)]));
   }
 
   function probsFromVictimHand(victimPlayer) {
@@ -47,10 +47,6 @@ const ColonistResolver = (() => {
     return probs;
   }
 
-  function snapshotVictimHand(victimPlayer) {
-    return Object.fromEntries(RESOURCES.map((r) => [r, Math.max(0, victimPlayer[r] || 0)]));
-  }
-
   function ensureVictimLossTracker(gameState, victim) {
     if (!gameState.victimLossesSinceSteal[victim]) {
       gameState.victimLossesSinceSteal[victim] = Object.fromEntries(RESOURCES.map((r) => [r, 0]));
@@ -58,30 +54,27 @@ const ColonistResolver = (() => {
     return gameState.victimLossesSinceSteal[victim];
   }
 
-  function getUnresolvedSteals(gameState, filter) {
-    return gameState.pendingUnknownSteals.filter((s) => !s.resolved && filter(s));
+  function activeSteals(gameState, filter) {
+    return gameState.pendingUnknownSteals.filter((s) => !s.consumed && filter(s));
   }
 
   function registerUnknownSteal(gameState, thief, victim) {
     const victimPlayer = gameState.players[victim];
-    const snapshot = snapshotVictimHand(victimPlayer);
-    const probs = probsFromVictimHand(victimPlayer);
-
     gameState.pendingUnknownSteals.push({
       id: `steal_${++stealIdCounter}_${Date.now()}`,
       thief,
       victim,
-      probs,
-      victimSnapshot: snapshot,
-      resolved: false,
-      resolvedType: null,
+      probs: probsFromVictimHand(victimPlayer),
+      victimSnapshot: snapshotHand(victimPlayer),
+      consumed: false,
+      identifiedType: null,
     });
   }
 
   function clearResolvedSteals(gameState, thief, victim, count) {
     let remaining = count;
     gameState.pendingUnknownSteals = gameState.pendingUnknownSteals.filter((steal) => {
-      if (remaining > 0 && !steal.resolved && steal.thief === thief && steal.victim === victim) {
+      if (remaining > 0 && steal.thief === thief && steal.victim === victim) {
         remaining--;
         return false;
       }
@@ -97,63 +90,108 @@ const ColonistResolver = (() => {
     if (player.unknownOut < 0) player.unknownOut = 0;
   }
 
-  function autoResolveIfCertain(gameState, steal) {
-    if (steal.resolved) return;
-    const maxP = Math.max(...RESOURCES.map((r) => steal.probs[r] || 0));
-    if (maxP >= 0.9999) {
-      const type = RESOURCES.find((r) => (steal.probs[r] || 0) >= maxP - 0.0001);
-      if (type) resolveStealFully(gameState, steal, type);
+  function setStealProbs(steal, type) {
+    steal.identifiedType = type;
+    for (const r of RESOURCES) {
+      steal.probs[r] = r === type ? 1 : 0;
     }
   }
 
-  function resolveStealFully(gameState, steal, type) {
-    if (steal.resolved) return;
+  /**
+   * Identify what type was stolen on this steal record.
+   * Reduces victim unknownOut once; thief unkIn stays until consumed in a build.
+   */
+  function identifyStealByType(gameState, steal, type) {
+    if (steal.identifiedType) return false;
 
-    const thief = gameState.players[steal.thief];
+    setStealProbs(steal, type);
     const victim = gameState.players[steal.victim];
-    if (!thief || !victim) return;
-
-    steal.resolved = true;
-    steal.resolvedType = type;
-    for (const r of RESOURCES) steal.probs[r] = r === type ? 1 : 0;
-
-    if (thief.unknownIn > 0) thief.unknownIn -= 1;
-    if (victim.unknownOut > 0) victim.unknownOut -= 1;
-    thief[type] = (thief[type] || 0) + 1;
-
-    clampResourceCounts(thief);
+    if (victim && victim.unknownOut > 0) {
+      victim.unknownOut -= 1;
+    }
     clampResourceCounts(victim);
+    return true;
   }
 
-  function resolveStealsByType(gameState, thief, type, count) {
-    let remaining = count;
-    const steals = getUnresolvedSteals(gameState, (s) => s.thief === thief).sort(
-      (a, b) => (b.probs[type] || 0) - (a.probs[type] || 0)
-    );
-
-    for (const steal of steals) {
-      if (remaining <= 0) break;
-      resolveStealFully(gameState, steal, type);
-      remaining -= 1;
+  function stealTypeFeasibleForSpend(knownBefore, cost, stolenType) {
+    for (const r of RESOURCES) {
+      const effective = (knownBefore[r] || 0) - (stolenType === r ? 1 : 0);
+      if (effective < (cost[r] || 0)) return false;
     }
+    return true;
   }
 
-  function resolvePairedSteals(gameState, victim, type, count) {
-    let remaining = count;
-    const steals = getUnresolvedSteals(gameState, (s) => s.victim === victim).sort(
-      (a, b) => (b.probs[type] || 0) - (a.probs[type] || 0)
+  /**
+   * Victim builds/buys while unkOut > 0: eliminate stolen types that would make
+   * the build impossible, then identify if only one type remains.
+   *
+   * Example: unkOut=1, known W1 G2 O3, builds city (2G+3O) → stolen must be Wood.
+   */
+  function constrainStealsByVictimSpend(gameState, victimName, knownBefore, cost) {
+    const player = gameState.players[victimName];
+    if (!player || player.unknownOut <= 0) return;
+
+    const steals = activeSteals(
+      gameState,
+      (s) => s.victim === victimName && !s.identifiedType
     );
 
     for (const steal of steals) {
-      if (remaining <= 0) break;
-      const thief = gameState.players[steal.thief];
-      const victimPlayer = gameState.players[victim];
-      if (!thief || !victimPlayer || thief.unknownIn <= 0 || victimPlayer.unknownOut <= 0) {
-        continue;
+      for (const T of RESOURCES) {
+        if (!stealTypeFeasibleForSpend(knownBefore, cost, T)) {
+          steal.probs[T] = 0;
+        }
       }
-      resolveStealFully(gameState, steal, type);
+      renormalize(steal.probs);
+
+      const possible = RESOURCES.filter((r) => (steal.probs[r] || 0) > 0.0001);
+      if (possible.length === 1) {
+        identifyStealByType(gameState, steal, possible[0]);
+      }
+    }
+  }
+
+  /** Victim revealed losing a hidden stolen card of type T (discard/trade). */
+  function identifyVictimSteals(gameState, victim, type, count) {
+    const victimPlayer = gameState.players[victim];
+    if (!victimPlayer) return;
+
+    let remaining = count;
+    const steals = activeSteals(gameState, (s) => s.victim === victim).sort(
+      (a, b) => (b.probs[type] || 0) - (a.probs[type] || 0)
+    );
+
+    for (const steal of steals) {
+      if (remaining <= 0 || victimPlayer.unknownOut <= 0) break;
+      if (identifyStealByType(gameState, steal, type)) {
+        remaining -= 1;
+      }
+    }
+  }
+
+  /** Thief built/bought using hidden robbed cards of type T. */
+  function consumeThiefUnkIn(gameState, thief, type, count) {
+    const player = gameState.players[thief];
+    if (!player) return;
+
+    let remaining = count;
+    const steals = activeSteals(gameState, (s) => s.thief === thief).sort(
+      (a, b) => (b.probs[type] || 0) - (a.probs[type] || 0)
+    );
+
+    for (const steal of steals) {
+      if (remaining <= 0 || player.unknownIn <= 0) break;
+
+      if (!steal.identifiedType) {
+        identifyStealByType(gameState, steal, type);
+      }
+
+      steal.consumed = true;
+      player.unknownIn -= 1;
       remaining -= 1;
     }
+
+    clampResourceCounts(player);
   }
 
   function updateStealProbsOnVictimLoss(gameState, victim, losses) {
@@ -165,7 +203,7 @@ const ColonistResolver = (() => {
       victimLosses[type] = (victimLosses[type] || 0) + amount;
     }
 
-    for (const steal of getUnresolvedSteals(gameState, (s) => s.victim === victim)) {
+    for (const steal of activeSteals(gameState, (s) => s.victim === victim)) {
       for (const r of RESOURCES) {
         const had = steal.victimSnapshot[r] || 0;
         const lost = victimLosses[r] || 0;
@@ -174,7 +212,11 @@ const ColonistResolver = (() => {
         }
       }
       renormalize(steal.probs);
-      autoResolveIfCertain(gameState, steal);
+
+      const possible = RESOURCES.filter((r) => (steal.probs[r] || 0) > 0.0001);
+      if (possible.length === 1) {
+        identifyStealByType(gameState, steal, possible[0]);
+      }
     }
   }
 
@@ -182,25 +224,25 @@ const ColonistResolver = (() => {
     const player = gameState.players[playerName];
     if (!player) return;
 
+    const knownBefore = snapshotHand(player);
+
     for (const type of RESOURCES) {
-      let need = cost[type] || 0;
+      const need = cost[type] || 0;
       if (need <= 0) continue;
 
       const fromKnown = Math.min(Math.max(player[type], 0), need);
       player[type] -= fromKnown;
-      need -= fromKnown;
 
-      if (need > 0 && player.unknownIn > 0) {
-        const fromUnknown = Math.min(player.unknownIn, need);
-        resolveStealsByType(gameState, playerName, type, fromUnknown);
-        need -= fromUnknown;
-      }
-
-      if (need > 0) {
-        const extra = Math.min(need, Math.max(0, player[type]));
-        player[type] -= extra;
+      const deficit = need - fromKnown;
+      if (deficit > 0) {
+        consumeThiefUnkIn(gameState, playerName, type, deficit);
       }
     }
+
+    if (player.unknownOut > 0) {
+      constrainStealsByVictimSpend(gameState, playerName, knownBefore, cost);
+    }
+
     clampResourceCounts(player);
   }
 
@@ -212,22 +254,13 @@ const ColonistResolver = (() => {
       let amount = losses[type] || 0;
       if (amount <= 0) continue;
 
-      if (player.unknownOut > 0) {
-        const fromUnknown = Math.min(amount, player.unknownOut);
-        amount -= fromUnknown;
-
-        if (fromUnknown > 0) {
-          resolvePairedSteals(gameState, playerName, type, fromUnknown);
-        }
-      }
-
-      const fromKnown = Math.min(amount, Math.max(0, player[type]));
+      const fromKnown = Math.min(Math.max(0, player[type]), amount);
       player[type] -= fromKnown;
       amount -= fromKnown;
 
-      if (amount > 0 && player.unknownIn > 0) {
-        const fromHidden = Math.min(amount, player.unknownIn);
-        resolveStealsByType(gameState, playerName, type, fromHidden);
+      if (amount > 0 && player.unknownOut > 0) {
+        const fromHidden = Math.min(amount, player.unknownOut);
+        identifyVictimSteals(gameState, playerName, type, fromHidden);
         amount -= fromHidden;
       }
     }
@@ -241,15 +274,7 @@ const ColonistResolver = (() => {
     if (!player) return;
 
     for (const type of RESOURCES) {
-      let amount = gains[type] || 0;
-      if (amount <= 0) continue;
-
-      if (player.unknownIn > 0) {
-        const fromUnknown = Math.min(player.unknownIn, amount);
-        resolveStealsByType(gameState, playerName, type, fromUnknown);
-        amount -= fromUnknown;
-      }
-
+      const amount = gains[type] || 0;
       if (amount > 0) {
         player[type] += amount;
       }
@@ -311,25 +336,23 @@ const ColonistResolver = (() => {
     return counts;
   }
 
-  function getStealsForPlayer(gameState, playerName) {
-    return gameState.pendingUnknownSteals.filter(
-      (s) => !s.resolved && (s.thief === playerName || s.victim === playerName)
-    );
-  }
-
-  function getThiefUnkInSteals(gameState, thief) {
-    return getUnresolvedSteals(gameState, (s) => s.thief === thief);
-  }
-
   function normalizeStealRecords(gameState) {
     if (!gameState.victimLossesSinceSteal) {
       gameState.victimLossesSinceSteal = {};
     }
     for (const steal of gameState.pendingUnknownSteals) {
       if (!steal.id) steal.id = `steal_legacy_${++stealIdCounter}`;
+      if (steal.consumed === undefined) {
+        steal.consumed = steal.resolved === true;
+      }
       if (!steal.probs) {
-        steal.probs = steal.resolvedType
-          ? Object.fromEntries(RESOURCES.map((r) => [r, r === steal.resolvedType ? 1 : 0]))
+        steal.probs = steal.identifiedType || steal.resolvedType
+          ? Object.fromEntries(
+              RESOURCES.map((r) => [
+                r,
+                r === (steal.identifiedType || steal.resolvedType) ? 1 : 0,
+              ])
+            )
           : uniformProbs();
       }
       if (!steal.victimSnapshot) {
@@ -356,8 +379,6 @@ const ColonistResolver = (() => {
     pruneByHandCounts,
     getPlayerCardCounts,
     clampResourceCounts,
-    getStealsForPlayer,
-    getThiefUnkInSteals,
     normalizeStealRecords,
   };
 })();

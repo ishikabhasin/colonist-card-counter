@@ -131,7 +131,7 @@ function getPublicState() {
   return {
     players: gameState.players,
     youPlayerName: gameState.youPlayerName,
-    pendingUnknownSteals: gameState.pendingUnknownSteals.filter((s) => !s.resolved),
+    pendingUnknownSteals: gameState.pendingUnknownSteals.filter((s) => !s.consumed),
     lastUpdated: Date.now(),
     url: window.location.href,
   };

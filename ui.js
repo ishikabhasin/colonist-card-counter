@@ -64,7 +64,7 @@ const ColonistUI = (() => {
     const rows = steals
       .map((steal, i) => {
         const maxPct = Math.max(...PROB_KEYS.map((k) => (steal.probs[k] || 0) * 100));
-        const certain = maxPct >= 99.9;
+        const certain = maxPct >= 99.9 || steal.identifiedType;
         return `
           <div class="crt-steal-prob${certain ? ' crt-steal-certain' : ''}">
             <div class="crt-steal-prob-header">
